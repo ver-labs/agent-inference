@@ -24,3 +24,15 @@ uv run replay/replay.py --label warm
 
 `uv run replay/replay.py --dry-run` shows which tasks would run, without a server.
 Recorded gaps are skipped by default; add `--real-gaps` to wait for them.
+
+## On a rented GPU
+
+On a Linux machine with an NVIDIA GPU (an L40S with 48 GB is enough) and access
+to `meta-llama/Llama-3.1-8B-Instruct`:
+
+```bash
+TASKS=1 TRIALS=1 bash replay/run_gpu.sh   # smoke test
+bash replay/run_gpu.sh                    # 20 tasks, cold and warm, 3 trials
+```
+
+Results go to `results/gpu/`. This script has not yet been run on a GPU.
