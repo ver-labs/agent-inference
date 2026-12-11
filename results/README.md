@@ -1,3 +1,5 @@
 # results
 
-Raw timings and charts. Nothing has been run yet.
+- [Where the input tokens go](tokens.md): new and repeated tokens per turn
+
+No timing runs yet.

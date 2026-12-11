@@ -13,7 +13,7 @@ Agents make many long model calls per task and wait on tools in between. This re
 - One comparison: warm cache versus cold cache
 - [Limitations](LIMITATIONS.md), stated up front
 
-No results yet.
+First result: [where the input tokens go](results/tokens.md). No model has been run yet, so there are no speed numbers.
 
 ## Later
 
