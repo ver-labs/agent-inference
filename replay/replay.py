@@ -1,0 +1,273 @@
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["huggingface_hub", "transformers", "jinja2"]
+# ///
+"""Replay agent traces against a Llama 3.1 8B server and time every request.
+
+Usage (after replay/prepare.py and replay/count_tokens.py, with a server running):
+
+    uv run replay/replay.py --label cold
+    uv run replay/replay.py --label warm
+
+The script sends the same requests whatever the label. Cold versus warm is
+decided by how the server was started; check cached_tokens in the output.
+
+One request is in flight at a time. Writes results/timings/<label>.jsonl (one
+row per request) and <label>.meta.json.
+"""
+
+import argparse
+import csv
+import http.client
+import json
+import random
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from huggingface_hub import snapshot_download
+from transformers import AutoTokenizer
+
+from render import MODEL, REVISION, render
+
+ROOT = Path(__file__).resolve().parent.parent
+TOKENIZER_DIR = ROOT / "data" / "tokenizer"
+
+
+def parse_args():
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("--label", help="name of this run, e.g. cold or warm-2")
+    p.add_argument("--url", default="http://127.0.0.1:8000")
+    p.add_argument("--model", default=MODEL, help="model name the server serves")
+    p.add_argument("--tasks", type=int, default=5, help="how many tasks to replay")
+    p.add_argument("--max-context", type=int, default=32768,
+                   help="skip tasks whose largest prompt plus reply exceeds this")
+    p.add_argument("--seed", type=int, default=0, help="which tasks get picked")
+    p.add_argument("--real-gaps", action="store_true",
+                   help="wait for the recorded gap before each request")
+    p.add_argument("--gap-cap", type=float, default=30.0, help="longest wait, seconds")
+    p.add_argument("--reset-between-tasks", action="store_true",
+                   help="empty the prefix cache before each task "
+                        "(server needs VLLM_SERVER_DEV_MODE=1)")
+    p.add_argument("--out", type=Path, default=ROOT / "results" / "timings")
+    p.add_argument("--dry-run", action="store_true",
+                   help="pick and tokenize the tasks, send nothing")
+    args = p.parse_args()
+    if not args.dry_run and not args.label:
+        p.error("--label is required unless --dry-run")
+    return args
+
+
+def pick_tasks(n, max_context, seed):
+    """Choose tasks that fit the context, at most one per GitHub issue."""
+    tasks = {}
+    with open(ROOT / "data" / "tasks.jsonl") as f:
+        for line in f:
+            task = json.loads(line)
+            tasks[task["task_id"]] = task
+
+    largest = {}
+    with open(ROOT / "results" / "tokens.csv") as f:
+        for row in csv.DictReader(f):
+            task = tasks[row["task_id"]]
+            reply = task["turns"][int(row["turn"]) - 1]["max_tokens"]
+            need = int(row["total"]) + reply
+            largest[row["task_id"]] = max(need, largest.get(row["task_id"], 0))
+
+    fitting = sorted(t for t in tasks if largest[t] <= max_context)
+    random.Random(seed).shuffle(fitting)
+    chosen, issues = [], set()
+    for task_id in fitting:
+        issue = "__".join(task_id.split("__")[:3])
+        if issue not in issues:
+            issues.add(issue)
+            chosen.append(tasks[task_id])
+        if len(chosen) == n:
+            break
+    return chosen, len(fitting)
+
+
+def tokenize_task(tokenizer, task):
+    return [
+        tokenizer(render(tokenizer, task["messages"][: t["n_messages"]]),
+                  add_special_tokens=False)["input_ids"]
+        for t in task["turns"]
+    ]
+
+
+class Server:
+    def __init__(self, url):
+        parts = urlsplit(url)
+        cls = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
+        self.conn = cls(parts.netloc, timeout=900)
+
+    def request(self, method, path, body=None):
+        headers = {"Content-Type": "application/json"} if body else {}
+        self.conn.request(method, path, json.dumps(body) if body else None, headers)
+        return self.conn.getresponse()
+
+    def get_json(self, path):
+        response = self.request("GET", path)
+        data = response.read()
+        return json.loads(data) if response.status == 200 else None
+
+    def complete(self, model, prompt_ids, max_tokens, cache_salt):
+        """Stream one completion and time it."""
+        body = {
+            "model": model,
+            "prompt": prompt_ids,
+            "max_tokens": max_tokens,
+            # force the recorded reply length so every run does the same work
+            "min_tokens": max_tokens,
+            "ignore_eos": True,
+            "temperature": 0,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+            "cache_salt": cache_salt,
+        }
+        start = time.perf_counter()
+        response = self.request("POST", "/v1/completions", body)
+        if response.status != 200:
+            raise RuntimeError(f"HTTP {response.status}: {response.read()[:500]!r}")
+        first, usage = None, {}
+        for line in response:
+            if not line.startswith(b"data: "):
+                continue
+            data = line[6:].strip()
+            if data == b"[DONE]":
+                break
+            chunk = json.loads(data)
+            if "error" in chunk:
+                raise RuntimeError(str(chunk["error"]))
+            if chunk.get("choices") and first is None:
+                first = time.perf_counter()
+            usage = chunk.get("usage") or usage
+        end = time.perf_counter()
+        response.read()  # finish the response so the connection can be reused
+        if first is None:
+            raise RuntimeError("stream ended without any output")
+        details = usage.get("prompt_tokens_details") or {}
+        return {
+            "ttft_s": first - start,
+            "total_s": end - start,
+            "prompt_tokens": usage.get("prompt_tokens"),
+            "completion_tokens": usage.get("completion_tokens"),
+            "cached_tokens": details.get("cached_tokens"),
+        }
+
+
+def finished_rows(path, tasks):
+    """Rows of tasks that completed without errors, so a rerun can skip them."""
+    if not path.exists():
+        return [], set()
+    rows = [json.loads(line) for line in path.read_text().splitlines() if line]
+    done = set()
+    for task in tasks:
+        ok = {r["turn"] for r in rows if r["task_id"] == task["task_id"] and "error" not in r}
+        if len(ok) == len(task["turns"]):
+            done.add(task["task_id"])
+    return [r for r in rows if r["task_id"] in done], done
+
+
+def main():
+    args = parse_args()
+    snapshot_download(MODEL, revision=REVISION, local_dir=TOKENIZER_DIR,
+                      allow_patterns=["tokenizer*", "special_tokens_map.json"])
+    tokenizer = AutoTokenizer.from_pretrained(TOKENIZER_DIR)
+    tasks, fitting = pick_tasks(args.tasks, args.max_context, args.seed)
+    if not tasks:
+        sys.exit("no task fits --max-context")
+    requests = sum(len(t["turns"]) for t in tasks)
+    print(f"{fitting} tasks fit in {args.max_context} tokens; replaying "
+          f"{len(tasks)} ({requests} requests)")
+
+    if args.dry_run:
+        prompt = sum(len(ids) for t in tasks for ids in tokenize_task(tokenizer, t))
+        reply = sum(x["max_tokens"] for t in tasks for x in t["turns"])
+        wait = sum(min(x["gap_s"], args.gap_cap) for t in tasks for x in t["turns"])
+        for t in tasks:
+            print(f"  {t['task_id']}  {len(t['turns'])} turns")
+        print(f"input tokens: {prompt:,}\noutput tokens: {reply:,}\n"
+              f"recorded gaps: {wait:,.0f} s")
+        return
+
+    server = Server(args.url)
+    try:
+        version = server.get_json("/version")
+    except OSError as error:
+        sys.exit(f"cannot reach a server at {args.url}: {error}")
+
+    args.out.mkdir(parents=True, exist_ok=True)
+    path = args.out / f"{args.label}.jsonl"
+    rows, done = finished_rows(path, tasks)
+    # new salt per run, so one run can never reuse another run's cache
+    salt = uuid.uuid4().hex
+    commit = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"],
+                            capture_output=True, text=True).stdout.strip()
+    (args.out / f"{args.label}.meta.json").write_text(json.dumps({
+        "args": {k: str(v) for k, v in vars(args).items()},
+        "server_version": version,
+        "server_models": server.get_json("/v1/models"),
+        "commit": commit,
+        "tokenizer_revision": REVISION,
+        "task_ids": [t["task_id"] for t in tasks],
+        "started": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+    }, indent=2) + "\n")
+
+    # warmup with text unrelated to the tasks, so first-run setup is not timed
+    for _ in range(3):
+        ids = tokenizer("warmup " + uuid.uuid4().hex * 20)["input_ids"]
+        server.complete(args.model, ids, 8, uuid.uuid4().hex)
+
+    errors = mismatches = 0
+    with open(path, "w") as out:
+        for row in rows:
+            out.write(json.dumps(row) + "\n")
+        for number, task in enumerate(tasks, start=1):
+            if task["task_id"] in done:
+                continue
+            prompts = tokenize_task(tokenizer, task)  # before any timing
+            if args.reset_between_tasks:
+                response = server.request("POST", "/reset_prefix_cache")
+                response.read()
+                if response.status != 200:
+                    sys.exit("cache reset failed; start the server with VLLM_SERVER_DEV_MODE=1")
+            for turn, (ids, t) in enumerate(zip(prompts, task["turns"]), start=1):
+                if args.real_gaps:
+                    time.sleep(min(t["gap_s"], args.gap_cap))
+                row = {"task_id": task["task_id"], "turn": turn,
+                       "sent_tokens": len(ids), "max_tokens": t["max_tokens"],
+                       "gap_s": t["gap_s"]}
+                try:
+                    row.update(server.complete(args.model, ids, t["max_tokens"], salt))
+                    mismatches += (row["prompt_tokens"] != len(ids)
+                                   or row["completion_tokens"] != t["max_tokens"])
+                except (OSError, RuntimeError, http.client.HTTPException) as error:
+                    row["error"] = str(error)
+                    errors += 1
+                    server = Server(args.url)
+                out.write(json.dumps(row) + "\n")
+                out.flush()
+            print(f"[{number}/{len(tasks)}] {task['task_id']}")
+
+    ok = [r for r in map(json.loads, path.read_text().splitlines()) if "error" not in r]
+    if ok:
+        ttft = sorted(r["ttft_s"] for r in ok)
+        cached = sum(r["cached_tokens"] or 0 for r in ok)
+        print(f"requests: {len(ok)} ok, {errors} failed, {mismatches} token count mismatches")
+        print(f"median time to first token: {ttft[len(ttft) // 2]:.3f} s")
+        if any(r["cached_tokens"] is not None for r in ok):
+            print(f"cached: {cached / sum(r['prompt_tokens'] for r in ok):.1%} of input tokens")
+        else:
+            print("server did not report cached tokens "
+                  "(start it with --enable-prompt-tokens-details)")
+    print(f"wrote {path}")
+    if errors:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
