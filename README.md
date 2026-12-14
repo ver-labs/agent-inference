@@ -13,7 +13,10 @@ Agents make many long model calls per task and wait on tools in between. This re
 - One comparison: warm cache versus cold cache
 - [Limitations](LIMITATIONS.md), stated up front
 
-First result: [where the input tokens go](results/tokens.md). No model has been run yet, so there are no speed numbers.
+**Answer so far:** with a warm cache the first token arrived 15x sooner, but total model time fell only 30%. Llama 3.1 8B on one H100, 20 tasks, one request at a time.
+
+- [Warm versus cold cache](results/gpu.md): the timings
+- [Where the input tokens go](results/tokens.md): 96% of input tokens repeat the previous turn
 
 ## Later
 

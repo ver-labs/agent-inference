@@ -27,7 +27,7 @@ Recorded gaps are skipped by default; add `--real-gaps` to wait for them.
 
 ## On a rented GPU
 
-On a Linux machine with an NVIDIA GPU (an L40S with 48 GB is enough) and access
+On a Linux machine with an NVIDIA GPU (tested on an H100 with 80 GB) and access
 to `meta-llama/Llama-3.1-8B-Instruct`:
 
 ```bash
@@ -35,4 +35,11 @@ TASKS=1 TRIALS=1 bash replay/run_gpu.sh   # smoke test
 bash replay/run_gpu.sh                    # 20 tasks, cold and warm, 3 trials
 ```
 
-Results go to `results/gpu/`. This script has not yet been run on a GPU.
+Results go to `results/gpu/`. The full run took about 1.5 hours on an H100.
+Copy the results off and delete the machine as soon as it finishes.
+
+Then make the table:
+
+```bash
+python3 replay/summarize.py
+```

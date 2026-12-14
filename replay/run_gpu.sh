@@ -29,7 +29,7 @@ fi
 if [ -z "${VLLM:-}" ]; then
   command -v nvidia-smi >/dev/null || { echo "no NVIDIA GPU found"; exit 1; }
   venv=data/venv-vllm
-  [ -x "$venv/bin/vllm" ] || { uv venv --python 3.12 "$venv"; uv pip install --python "$venv/bin/python" "vllm==$VLLM_VERSION"; }
+  [ -x "$venv/bin/vllm" ] || { uv venv --python-preference only-managed --python 3.12 "$venv"; uv pip install --python "$venv/bin/python" "vllm==$VLLM_VERSION"; }
   VLLM="$venv/bin/vllm"
   echo "downloading the model (skipped if already there)"
   "$venv/bin/hf" download "$MODEL" --revision "$MODEL_REVISION" --exclude "original/*" >/dev/null

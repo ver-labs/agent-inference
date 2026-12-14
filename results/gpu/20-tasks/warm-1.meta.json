@@ -1,0 +1,73 @@
+{
+  "args": {
+    "label": "warm-1",
+    "url": "http://127.0.0.1:8000",
+    "model": "meta-llama/Llama-3.1-8B-Instruct",
+    "tasks": "20",
+    "max_context": "32768",
+    "seed": "0",
+    "real_gaps": "False",
+    "gap_cap": "30.0",
+    "reset_between_tasks": "False",
+    "out": "results/gpu/20-tasks",
+    "dry_run": "False"
+  },
+  "server_version": {
+    "version": "0.34.0"
+  },
+  "server_models": {
+    "object": "list",
+    "data": [
+      {
+        "id": "meta-llama/Llama-3.1-8B-Instruct",
+        "object": "model",
+        "created": 1796998004,
+        "owned_by": "vllm",
+        "root": "meta-llama/Llama-3.1-8B-Instruct",
+        "parent": null,
+        "max_model_len": 32768,
+        "permission": [
+          {
+            "id": "modelperm-b4d185060510ae34",
+            "object": "model_permission",
+            "created": 1796998004,
+            "allow_create_engine": false,
+            "allow_sampling": true,
+            "allow_logprobs": true,
+            "allow_search_indices": false,
+            "allow_view": true,
+            "allow_fine_tuning": false,
+            "organization": "*",
+            "group": null,
+            "is_blocking": false
+          }
+        ]
+      }
+    ]
+  },
+  "commit": "83a2697503f80fab03eceba74b26a6bfe76c4a9d",
+  "tokenizer_revision": "142d428004044c37c441272c91316251d9aecc58",
+  "task_ids": [
+    "swebench__scikit-learn__scikit-learn-15100__minimax",
+    "swebench__sympy__sympy-19346__minimax",
+    "swebench__sympy__sympy-15809__minimax",
+    "swebench__scikit-learn__scikit-learn-11310__minimax",
+    "swebench__pylint-dev__pylint-6528__minimax",
+    "swebench__django__django-11119__minimax",
+    "swebench__django__django-14725__claude",
+    "swebench__django__django-13089__minimax",
+    "swebench__django__django-13810__minimax",
+    "swebench__sympy__sympy-17630__minimax",
+    "swebench__django__django-12143__minimax",
+    "swebench__django__django-13658__minimax",
+    "swebench__django__django-14017__claude",
+    "swebench__astropy__astropy-7606__minimax",
+    "swebench__pytest-dev__pytest-7982__minimax",
+    "swebench__sympy__sympy-20590__minimax__run2",
+    "swebench__matplotlib__matplotlib-23412__minimax",
+    "swebench__django__django-14631__claude",
+    "swebench__psf__requests-1766__minimax",
+    "swebench__django__django-12774__minimax"
+  ],
+  "started": "2026-12-11T14:06:44+0000"
+}

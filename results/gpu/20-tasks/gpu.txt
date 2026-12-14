@@ -1,0 +1,3 @@
+name, memory.total [MiB], driver_version
+NVIDIA H100 80GB HBM3, 81559 MiB, 580.196.07
+vllm 0.34.0
