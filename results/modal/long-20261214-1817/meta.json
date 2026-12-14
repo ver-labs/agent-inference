@@ -1,0 +1,17 @@
+{
+  "model": "meta-llama/Llama-3.1-8B-Instruct",
+  "revision": "0e9e39f249a16976918f6564b8830bc894c89659",
+  "vllm": "0.34.0",
+  "gpu": "H100",
+  "gpu_name": "NVIDIA H100 80GB HBM3",
+  "max_model_len": 77824,
+  "trials": 1,
+  "tasks": {
+    "swebench__matplotlib__matplotlib-23412__minimax": 50,
+    "swebench__sympy__sympy-19346__minimax": 8,
+    "swebench__django__django-12713__minimax": 50,
+    "swebench__sphinx-doc__sphinx-9658__minimax": 40,
+    "swebench__django__django-11239__minimax": 50,
+    "swebench__sympy__sympy-24562__minimax": 8
+  }
+}

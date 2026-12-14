@@ -1,0 +1,68 @@
+{
+  "buckets": [
+    {
+      "bucket": "<16K",
+      "requests": 35,
+      "median_prompt_tokens": 12439,
+      "mean_output_tokens": 139,
+      "median_ttft_off_s": 0.360875790999998,
+      "prefill_off_s": 12.168317092000592,
+      "decode_off_s": 31.845880587999446,
+      "total_off_s": 44.01419768000004,
+      "median_ttft_on_s": 0.0379352609999728,
+      "prefill_on_s": 1.9689689089997842,
+      "decode_on_s": 31.85155117400032,
+      "total_on_s": 33.820520083000105,
+      "saved_pct": 23.15997594937853
+    },
+    {
+      "bucket": "16-32K",
+      "requests": 87,
+      "median_prompt_tokens": 23966,
+      "mean_output_tokens": 301,
+      "median_ttft_off_s": 0.7935361639999883,
+      "prefill_off_s": 70.90976873799968,
+      "decode_off_s": 186.0632666090007,
+      "total_off_s": 256.9730353470004,
+      "median_ttft_on_s": 0.05354182900001092,
+      "prefill_on_s": 6.433094225000559,
+      "decode_on_s": 186.02968561399996,
+      "total_on_s": 192.46277983900052,
+      "saved_pct": 25.103900656693124
+    },
+    {
+      "bucket": "32-64K",
+      "requests": 67,
+      "median_prompt_tokens": 49534,
+      "mean_output_tokens": 788,
+      "median_ttft_off_s": 2.228223536000087,
+      "prefill_off_s": 144.46037036000024,
+      "decode_off_s": 433.9546706240002,
+      "total_off_s": 578.4150409840004,
+      "median_ttft_on_s": 0.10655207699994662,
+      "prefill_on_s": 9.158395035000694,
+      "decode_on_s": 433.9815019949991,
+      "total_on_s": 443.1398970299998,
+      "saved_pct": 23.387210630600187
+    },
+    {
+      "bucket": "64K+",
+      "requests": 17,
+      "median_prompt_tokens": 69936,
+      "mean_output_tokens": 677,
+      "median_ttft_off_s": 3.7412605430001804,
+      "prefill_off_s": 65.13814290700009,
+      "decode_off_s": 104.83087893000015,
+      "total_off_s": 169.96902183700024,
+      "median_ttft_on_s": 0.1382660090000627,
+      "prefill_on_s": 2.686674454000581,
+      "decode_on_s": 104.83306918400024,
+      "total_on_s": 107.51974363800082,
+      "saved_pct": 36.741564741655154
+    }
+  ],
+  "note": "prefill_s is time to first token, so an approximation of prefill. Off means a new cache salt per request, not caching disabled.",
+  "errors": 0,
+  "unpaired_requests": 0,
+  "cached_tokens_in_off_runs": 0
+}

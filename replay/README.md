@@ -44,3 +44,11 @@ Then make the table:
 python3 replay/summarize.py
 uv run replay/plot.py         # charts
 ```
+
+## Longer prompts on Modal
+
+```bash
+uv run replay/modal_long.py --dry-run   # plan and cost estimate, free
+```
+
+The commands to run and summarize it are at the top of `modal_long.py`.

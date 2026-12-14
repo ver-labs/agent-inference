@@ -10,3 +10,5 @@ models/
 
 # server logs
 results/gpu/**/logs/
+results/modal/**/server.log
+results/modal/**/started

@@ -12,6 +12,7 @@ Read these with any number from v0.
 ## Which tasks
 
 - 20 of the 271 tasks that fit in 32K tokens, out of 665. Longer sessions are left out
+- A second run on Modal covers longer prompts, up to about 75K tokens: 6 tasks, one trial, only 17 requests above 64K. There "cache off" means a new cache key per request, and the FlashInfer sampler was turned off
 - 17 were recorded with MiniMax, 3 with Claude, none with DeepSeek
 - 9 of the 20 are Django tasks
 - The dataset stops sessions at 50 turns
