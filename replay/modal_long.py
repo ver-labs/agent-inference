@@ -5,7 +5,7 @@
 """Cache off versus on for long prompts, on one Modal H100.
 
     uv run replay/modal_long.py --dry-run                # plan and estimate, free
-    uvx modal run replay/modal_long.py                   # same plan, via Modal, free
+    uvx modal run replay/modal_long.py                   # same plan via Modal, no GPU
     uvx modal run --detach replay/modal_long.py --confirm    # rents the GPU
     uvx modal volume get agent-inference-results <run> results/modal
     uv run replay/modal_long.py --summarize results/modal/<run>
@@ -29,10 +29,8 @@ import uuid
 from collections import defaultdict
 from pathlib import Path
 
-try:
-    import modal
-except ImportError:  # the dry run and the summary do not need it
-    modal = None
+import modal
+
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -57,14 +55,12 @@ def bucket(tokens):
     return [name for name, low in BUCKETS if tokens >= low][-1]
 
 
-# ---------------------------------------------------------------- planning
-
 def load_tokens():
-    """task_id -> [(prompt, new, repeated) for each turn], from count_tokens.py."""
+    """task_id -> [(prompt, new) for each turn], from count_tokens.py."""
     tokens = defaultdict(list)
     with open(ROOT / "results" / "tokens.csv") as f:
         for r in csv.DictReader(f):
-            tokens[r["task_id"]].append((int(r["total"]), int(r["new"]), int(r["repeated"])))
+            tokens[r["task_id"]].append((int(r["total"]), int(r["new"])))
     return tokens
 
 
@@ -137,7 +133,7 @@ def plan(args):
     print(f"{'task':58} {'turns':>5} {'longest prompt':>15} {'input tokens':>13}")
     for t in tasks:
         v = tokens[t["task_id"]][: len(t["turns"])]
-        for (prompt, new, _), turn in zip(v, t["turns"]):
+        for (prompt, new), turn in zip(v, t["turns"]):
             reply_s = turn["max_tokens"] * write_s
             off += a + b * prompt + reply_s
             on += 0.04 + b * new + reply_s
@@ -169,8 +165,6 @@ def add_plan_args(p):
     p.add_argument("--max-turns", type=int, default=0, help="cut long tasks to N turns")
     p.add_argument("--trials", type=int, default=1)
 
-
-# ---------------------------------------------------------------- the run
 
 def run_requests(Server, url, server, tasks, prompts, trials, path, done, deadline, commit):
     """Send every request off and on, saving each row as it arrives."""
@@ -217,124 +211,119 @@ def run_requests(Server, url, server, tasks, prompts, trials, path, done, deadli
                     print(f"trial {trial} {mode:3} {t['task_id']}")
 
 
-# ---------------------------------------------------------------- Modal
+app = modal.App("agent-inference-long")
+hf_cache = modal.Volume.from_name("agent-inference-hf", create_if_missing=True)
+results = modal.Volume.from_name("agent-inference-results", create_if_missing=True)
+secret = modal.Secret.from_name("huggingface")
+image = (
+    modal.Image.debian_slim(python_version="3.12")
+    .pip_install(f"vllm=={VLLM_VERSION}")
+    # the FlashInfer sampler compiles at startup and fails on this image
+    .env({"HF_HOME": "/hf", "VLLM_USE_FLASHINFER_SAMPLER": "0"})
+    .add_local_file(HERE / "replay.py", "/root/replay.py")
+    .add_local_file(HERE / "render.py", "/root/render.py")
+)
 
-if modal:
-    app = modal.App("agent-inference-long")
-    hf_cache = modal.Volume.from_name("agent-inference-hf", create_if_missing=True)
-    results = modal.Volume.from_name("agent-inference-results", create_if_missing=True)
-    secret = modal.Secret.from_name("huggingface")
-    image = (
-        modal.Image.debian_slim(python_version="3.12")
-        .pip_install(f"vllm=={VLLM_VERSION}")
-        # the FlashInfer sampler compiles at startup and fails on this image
-        .env({"HF_HOME": "/hf", "VLLM_USE_FLASHINFER_SAMPLER": "0"})
-        .add_local_file(HERE / "replay.py", "/root/replay.py")
-        .add_local_file(HERE / "render.py", "/root/render.py")
-    )
+@app.function(image=image, volumes={"/hf": hf_cache}, secrets=[secret], timeout=1800)
+def download():
+    """Fetch the weights on a CPU machine, so the GPU does not wait for them."""
+    from huggingface_hub import snapshot_download
+    from render import MODEL as TOKENIZER, REVISION
 
-    @app.function(image=image, volumes={"/hf": hf_cache}, secrets=[secret], timeout=1800)
-    def download():
-        """Fetch the weights on a CPU machine, so the GPU does not wait for them."""
-        from huggingface_hub import snapshot_download
-        from render import MODEL as TOKENIZER, REVISION
+    snapshot_download(MODEL, revision=MODEL_REVISION, ignore_patterns=["original/*"])
+    snapshot_download(TOKENIZER, revision=REVISION,
+                      allow_patterns=["tokenizer*", "special_tokens_map.json"])
+    hf_cache.commit()
 
-        snapshot_download(MODEL, revision=MODEL_REVISION, ignore_patterns=["original/*"])
-        snapshot_download(TOKENIZER, revision=REVISION,
-                          allow_patterns=["tokenizer*", "special_tokens_map.json"])
-        hf_cache.commit()
+@app.function(image=image, gpu=GPU, cpu=CPU_CORES, memory=MEMORY_GIB * 1024,
+              volumes={"/hf": hf_cache, "/out": results}, secrets=[secret],
+              timeout=TIMEOUT, retries=0, max_containers=1)
+def bench(run, tasks, trials, max_len, time_limit):
+    from huggingface_hub import snapshot_download
+    from transformers import AutoTokenizer
+    from render import MODEL as TOKENIZER, REVISION
+    from replay import Server, tokenize_task
 
-    @app.function(image=image, gpu=GPU, cpu=CPU_CORES, memory=MEMORY_GIB * 1024,
-                  volumes={"/hf": hf_cache, "/out": results}, secrets=[secret],
-                  timeout=TIMEOUT, retries=0, max_containers=1)
-    def bench(run, tasks, trials, max_len, time_limit):
-        from huggingface_hub import snapshot_download
-        from transformers import AutoTokenizer
-        from render import MODEL as TOKENIZER, REVISION
-        from replay import Server, tokenize_task
+    out = Path("/out") / run
+    out.mkdir(parents=True, exist_ok=True)
+    path = out / "rows.jsonl"
+    stamp = out / "started"
+    if not stamp.exists():
+        stamp.write_text(str(time.time()))
+        results.commit()
+    deadline = float(stamp.read_text()) + time_limit - 90
+    if time.time() > deadline:
+        print("time budget already used; not starting the server")
+        return
+    # if Modal restarts the container, skip what is already saved
+    done = set()
+    if path.exists():
+        done = {(r["task_id"], r["mode"], r["trial"], r["turn"])
+                for r in map(json.loads, path.read_text().splitlines()) if "error" not in r}
 
-        out = Path("/out") / run
-        out.mkdir(parents=True, exist_ok=True)
-        path = out / "rows.jsonl"
-        stamp = out / "started"
-        if not stamp.exists():
-            stamp.write_text(str(time.time()))
-            results.commit()
-        deadline = float(stamp.read_text()) + time_limit - 90
-        if time.time() > deadline:
-            print("time budget already used; not starting the server")
-            return
-        # if Modal restarts the container, skip what is already saved
-        done = set()
-        if path.exists():
-            done = {(r["task_id"], r["mode"], r["trial"], r["turn"])
-                    for r in map(json.loads, path.read_text().splitlines()) if "error" not in r}
+    tokenizer = AutoTokenizer.from_pretrained(snapshot_download(
+        TOKENIZER, revision=REVISION, local_files_only=True,
+        allow_patterns=["tokenizer*", "special_tokens_map.json"]))
+    prompts = {t["task_id"]: tokenize_task(tokenizer, t) for t in tasks}
 
-        tokenizer = AutoTokenizer.from_pretrained(snapshot_download(
-            TOKENIZER, revision=REVISION, local_files_only=True,
-            allow_patterns=["tokenizer*", "special_tokens_map.json"]))
-        prompts = {t["task_id"]: tokenize_task(tokenizer, t) for t in tasks}
+    log = open(out / "server.log", "a")
+    proc = subprocess.Popen(
+        ["vllm", "serve", MODEL, "--revision", MODEL_REVISION,
+         "--tokenizer-revision", MODEL_REVISION, "--port", "8000",
+         "--max-model-len", str(max_len), "--enable-prefix-caching",
+         "--enable-prompt-tokens-details"],
+        stdout=log, stderr=subprocess.STDOUT)
+    url = "http://127.0.0.1:8000"
+    try:
+        for _ in range(180):
+            try:
+                if Server(url).request("GET", "/health").status == 200:
+                    break
+            except OSError:
+                pass
+            if proc.poll() is not None:
+                print((out / "server.log").read_text()[-4000:])
+                raise RuntimeError("server exited; see server.log")
+            time.sleep(5)
+        server = Server(url)
+        for _ in range(3):
+            server.complete(MODEL, tokenizer("warmup " + uuid.uuid4().hex * 20)["input_ids"],
+                            8, uuid.uuid4().hex)
+        (out / "meta.json").write_text(json.dumps({
+            "model": MODEL, "revision": MODEL_REVISION, "vllm": VLLM_VERSION, "gpu": GPU,
+            "gpu_name": subprocess.run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+                                       capture_output=True, text=True).stdout.strip(),
+            "max_model_len": max_len, "trials": trials,
+            "tasks": {t["task_id"]: len(t["turns"]) for t in tasks},
+        }, indent=2) + "\n")
+        results.commit()
 
-        log = open(out / "server.log", "a")
-        proc = subprocess.Popen(
-            ["vllm", "serve", MODEL, "--revision", MODEL_REVISION,
-             "--tokenizer-revision", MODEL_REVISION, "--port", "8000",
-             "--max-model-len", str(max_len), "--enable-prefix-caching",
-             "--enable-prompt-tokens-details"],
-            stdout=log, stderr=subprocess.STDOUT)
-        url = "http://127.0.0.1:8000"
-        try:
-            for _ in range(180):
-                try:
-                    if Server(url).request("GET", "/health").status == 200:
-                        break
-                except OSError:
-                    pass
-                if proc.poll() is not None:
-                    print((out / "server.log").read_text()[-4000:])
-                    raise RuntimeError("server exited; see server.log")
-                time.sleep(5)
-            server = Server(url)
-            for _ in range(3):
-                server.complete(MODEL, tokenizer("warmup " + uuid.uuid4().hex * 20)["input_ids"],
-                                8, uuid.uuid4().hex)
-            (out / "meta.json").write_text(json.dumps({
-                "model": MODEL, "revision": MODEL_REVISION, "vllm": VLLM_VERSION, "gpu": GPU,
-                "gpu_name": subprocess.run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
-                                           capture_output=True, text=True).stdout.strip(),
-                "max_model_len": max_len, "trials": trials,
-                "tasks": {t["task_id"]: len(t["turns"]) for t in tasks},
-            }, indent=2) + "\n")
-            results.commit()
+        run_requests(Server, url, server, tasks, prompts, trials, path, done,
+                     deadline, results.commit)
+    finally:
+        proc.terminate()
+        log.close()
+        results.commit()
 
-            run_requests(Server, url, server, tasks, prompts, trials, path, done,
-                         deadline, results.commit)
-        finally:
-            proc.terminate()
-            log.close()
-            results.commit()
+@app.local_entrypoint()
+def main(confirm: bool = False, long: int = 2, mid: int = 2, short: int = 2,
+         max_turns: int = 0, trials: int = 1):
+    args = argparse.Namespace(long=long, mid=mid, short=short,
+                              max_turns=max_turns, trials=trials)
+    tasks, seconds, longest = plan(args)
+    if seconds * RATE > 0.9 * BUDGET:
+        sys.exit("estimate is too close to the budget; use fewer tasks or --max-turns")
+    if not confirm:
+        print("\nnothing was run. Add --confirm to rent the GPU.")
+        return
+    run = time.strftime("long-%Y%m%d-%H%M")
+    print(f"\nrun name: {run}\n"
+          f"uvx modal volume get agent-inference-results {run} results/modal\n"
+          f"uv run replay/modal_long.py --summarize results/modal/{run}\n")
+    download.remote()
+    max_len = (longest // 4096 + 1) * 4096
+    bench.remote(run, tasks, trials, max_len, TIMEOUT)
 
-    @app.local_entrypoint()
-    def main(confirm: bool = False, long: int = 2, mid: int = 2, short: int = 2,
-             max_turns: int = 0, trials: int = 1):
-        args = argparse.Namespace(long=long, mid=mid, short=short,
-                                  max_turns=max_turns, trials=trials)
-        tasks, seconds, longest = plan(args)
-        if seconds * RATE > 0.9 * BUDGET:
-            sys.exit("estimate is too close to the budget; use fewer tasks or --max-turns")
-        if not confirm:
-            print("\nnothing was run. Add --confirm to rent the GPU.")
-            return
-        run = time.strftime("long-%Y%m%d-%H%M")
-        print(f"\nrun name: {run}\n"
-              f"uvx modal volume get agent-inference-results {run} results/modal\n"
-              f"uv run replay/modal_long.py --summarize results/modal/{run}\n")
-        download.remote()
-        max_len = (longest // 4096 + 1) * 4096
-        bench.remote(run, tasks, trials, max_len, TIMEOUT)
-
-
-# ---------------------------------------------------------------- summary
 
 def summarize(folder):
     folder = Path(folder)

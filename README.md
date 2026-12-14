@@ -9,9 +9,9 @@ Agents make many long model calls per task and wait on tools in between. This re
 **Question:** how much does a warm KV cache save on coding agent traces?
 
 - One trace source: SWE-bench Verified agent sessions from [sammshen/lmcache-agentic-traces](https://huggingface.co/datasets/sammshen/lmcache-agentic-traces) (CC BY 4.0)
-- One model: an 8B model with grouped-query attention
+- One model: Llama 3.1 8B Instruct (grouped-query attention)
 - One comparison: warm cache versus cold cache
-- [Limitations](LIMITATIONS.md), stated up front
+- [Limitations](LIMITATIONS.md)
 
 **Answer so far:** with a warm cache the first token arrived 15x sooner, but total model time fell only 30%. Llama 3.1 8B on one H100, 20 tasks, one request at a time.
 

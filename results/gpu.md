@@ -17,7 +17,7 @@ Each value is the median of the trials.
 | Time after first token, summed | 694 s | 694 s |
 | Input tokens served from cache | 0.0% | 96.1% |
 
-After the first token, which is mostly writing the reply, took 68% of model time cold and 96% warm.
+Time after the first token, mostly writing the reply, was 68% of model time cold and 96% warm.
 
 ## Each trial
 

@@ -97,7 +97,7 @@ for label, key, fmt in (
     out.append(f"| {label} | {fmt.format(mid('cold', key))} | {fmt.format(mid('warm', key))} |")
 out += [
     "",
-    f"After the first token, which is mostly writing the reply, took "
+    f"Time after the first token, mostly writing the reply, was "
     f"{mid('cold', 'rest') / mid('cold', 'total'):.0%} of model time cold and "
     f"{mid('warm', 'rest') / mid('warm', 'total'):.0%} warm.",
     "",

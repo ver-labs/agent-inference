@@ -1,6 +1,6 @@
 """Turn one request into the exact text Llama 3.1 8B would see.
 
-Shared by token counting and (later) replay, so both use identical prompts.
+Shared by token counting and replay, so both use identical prompts.
 """
 
 import json
