@@ -42,4 +42,5 @@ Then make the table:
 
 ```bash
 python3 replay/summarize.py
+uv run replay/plot.py         # charts
 ```
