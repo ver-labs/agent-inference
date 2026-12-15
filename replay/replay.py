@@ -12,8 +12,10 @@ Usage (after replay/prepare.py and replay/count_tokens.py, with a server running
 The script sends the same requests whatever the label. Cold versus warm is
 decided by how the server was started; check cached_tokens in the output.
 
-One request is in flight at a time. Writes results/timings/<label>.jsonl (one
-row per request) and <label>.meta.json.
+--sessions N keeps N tasks running at once, each sending its own turns in order.
+The default is one task, so one request in flight.
+
+Writes results/timings/<label>.jsonl (one row per request) and <label>.meta.json.
 """
 
 import argparse
@@ -23,8 +25,10 @@ import json
 import random
 import subprocess
 import sys
+import threading
 import time
 import uuid
+from collections import deque
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -46,6 +50,8 @@ def parse_args():
     p.add_argument("--max-context", type=int, default=32768,
                    help="skip tasks whose largest prompt plus reply exceeds this")
     p.add_argument("--seed", type=int, default=0, help="which tasks get picked")
+    p.add_argument("--sessions", type=int, default=1,
+                   help="how many tasks to run at the same time")
     p.add_argument("--real-gaps", action="store_true",
                    help="wait for the recorded gap before each request")
     p.add_argument("--gap-cap", type=float, default=30.0, help="longest wait, seconds")
@@ -58,6 +64,10 @@ def parse_args():
     args = p.parse_args()
     if not args.dry_run and not args.label:
         p.error("--label is required unless --dry-run")
+    if args.sessions < 1:
+        p.error("--sessions must be at least 1")
+    if args.sessions > 1 and args.reset_between_tasks:
+        p.error("--reset-between-tasks would empty the cache under other sessions")
     return args
 
 
@@ -103,6 +113,11 @@ class Server:
         parts = urlsplit(url)
         cls = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
         self.conn = cls(parts.netloc, timeout=900)
+
+    def reconnect(self):
+        """vLLM drops idle connections after 5 s; open a new one before timing."""
+        self.conn.close()
+        self.conn.connect()
 
     def request(self, method, path, body=None):
         headers = {"Content-Type": "application/json"} if body else {}
@@ -172,6 +187,70 @@ def finished_rows(path, tasks):
     return [r for r in rows if r["task_id"] in done], done
 
 
+def replay_task(server, args, task, prompts, salt, run_start, record):
+    """Send one task's turns in order. Returns the connection to use next."""
+    if args.reset_between_tasks:
+        response = server.request("POST", "/reset_prefix_cache")
+        response.read()
+        if response.status != 200:
+            sys.exit("cache reset failed; start the server with VLLM_SERVER_DEV_MODE=1")
+    for turn, (ids, t) in enumerate(zip(prompts, task["turns"]), start=1):
+        wait = min(t["gap_s"], args.gap_cap) if args.real_gaps else 0
+        time.sleep(wait)
+        row = {"task_id": task["task_id"], "turn": turn,
+               "sent_tokens": len(ids), "max_tokens": t["max_tokens"],
+               "gap_s": t["gap_s"]}
+        try:
+            if wait:
+                server.reconnect()
+            row["sent_at_s"] = time.perf_counter() - run_start
+            row.update(server.complete(args.model, ids, t["max_tokens"], salt))
+        except (OSError, RuntimeError, http.client.HTTPException) as error:
+            row["error"] = str(error)
+            server = Server(args.url)
+        record(row)
+    return server
+
+
+def run_sessions(args, jobs, salt, record):
+    """Replay every (task, prompts) job, args.sessions tasks at a time."""
+    waiting = deque(jobs)
+    failures = []
+    run_start = time.perf_counter()
+    finished = 0
+
+    def session():
+        nonlocal finished
+        server = Server(args.url)
+        try:
+            while waiting and not failures:
+                try:
+                    task, prompts = waiting.popleft()
+                except IndexError:  # another session took the last one
+                    return
+                server = replay_task(server, args, task, prompts, salt, run_start, record)
+                finished += 1
+                print(f"[{finished}/{len(jobs)}] {task['task_id']}")
+        except BaseException as error:  # hand it to the main thread
+            failures.append(error)
+
+    threads = [threading.Thread(target=session, daemon=True) for _ in range(args.sessions)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    if failures:
+        raise failures[0]
+    return time.perf_counter() - run_start
+
+
+def reused_from_cache(rows):
+    """For each follow-up request, how much of the previous prompt was still cached."""
+    previous = {(r["task_id"], r["turn"] + 1): r["prompt_tokens"] for r in rows}
+    return [(min(r["cached_tokens"], previous[key]), previous[key])
+            for r in rows if (key := (r["task_id"], r["turn"])) in previous]
+
+
 def main():
     args = parse_args()
     snapshot_download(MODEL, revision=REVISION, local_dir=TOKENIZER_DIR,
@@ -202,7 +281,12 @@ def main():
 
     args.out.mkdir(parents=True, exist_ok=True)
     path = args.out / f"{args.label}.jsonl"
-    rows, done = finished_rows(path, tasks)
+    rows, done = [], set()
+    if args.sessions == 1:
+        rows, done = finished_rows(path, tasks)
+    elif path.exists():
+        # resuming would run the remaining tasks under a lighter load
+        sys.exit(f"{path} exists; pick a new --label")
     # new salt per run, so one run can never reuse another run's cache
     salt = uuid.uuid4().hex
     commit = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"],
@@ -222,45 +306,44 @@ def main():
         ids = tokenizer("warmup " + uuid.uuid4().hex * 20)["input_ids"]
         server.complete(args.model, ids, 8, uuid.uuid4().hex)
 
+    # tokenize before any timing
+    jobs = [(task, tokenize_task(tokenizer, task))
+            for task in tasks if task["task_id"] not in done]
     errors = mismatches = 0
+    lock = threading.Lock()
     with open(path, "w") as out:
         for row in rows:
             out.write(json.dumps(row) + "\n")
-        for number, task in enumerate(tasks, start=1):
-            if task["task_id"] in done:
-                continue
-            prompts = tokenize_task(tokenizer, task)  # before any timing
-            if args.reset_between_tasks:
-                response = server.request("POST", "/reset_prefix_cache")
-                response.read()
-                if response.status != 200:
-                    sys.exit("cache reset failed; start the server with VLLM_SERVER_DEV_MODE=1")
-            for turn, (ids, t) in enumerate(zip(prompts, task["turns"]), start=1):
-                if args.real_gaps:
-                    time.sleep(min(t["gap_s"], args.gap_cap))
-                row = {"task_id": task["task_id"], "turn": turn,
-                       "sent_tokens": len(ids), "max_tokens": t["max_tokens"],
-                       "gap_s": t["gap_s"]}
-                try:
-                    row.update(server.complete(args.model, ids, t["max_tokens"], salt))
-                    mismatches += (row["prompt_tokens"] != len(ids)
-                                   or row["completion_tokens"] != t["max_tokens"])
-                except (OSError, RuntimeError, http.client.HTTPException) as error:
-                    row["error"] = str(error)
+
+        def record(row):
+            nonlocal errors, mismatches
+            with lock:
+                if "error" in row:
                     errors += 1
-                    server = Server(args.url)
+                else:
+                    mismatches += (row["prompt_tokens"] != row["sent_tokens"]
+                                   or row["completion_tokens"] != row["max_tokens"])
                 out.write(json.dumps(row) + "\n")
                 out.flush()
-            print(f"[{number}/{len(tasks)}] {task['task_id']}")
+
+        wall = run_sessions(args, jobs, salt, record)
 
     ok = [r for r in map(json.loads, path.read_text().splitlines()) if "error" not in r]
     if ok:
         ttft = sorted(r["ttft_s"] for r in ok)
         cached = sum(r["cached_tokens"] or 0 for r in ok)
         print(f"requests: {len(ok)} ok, {errors} failed, {mismatches} token count mismatches")
-        print(f"median time to first token: {ttft[len(ttft) // 2]:.3f} s")
+        print(f"time to first token: median {ttft[len(ttft) // 2]:.3f} s, "
+              f"p99 {ttft[int(len(ttft) * 0.99)]:.3f} s")
+        print(f"sessions: {args.sessions}, wall time {wall:,.0f} s")
         if any(r["cached_tokens"] is not None for r in ok):
             print(f"cached: {cached / sum(r['prompt_tokens'] for r in ok):.1%} of input tokens")
+            reuse = reused_from_cache(ok)
+            if reuse:
+                kept, had = map(sum, zip(*reuse))
+                lost = sum(k < 0.95 * h for k, h in reuse)
+                print(f"previous prompt still cached: {kept / had:.1%} "
+                      f"({lost} of {len(reuse)} follow-ups lost more than 5%)")
         else:
             print("server did not report cached tokens "
                   "(start it with --enable-prompt-tokens-details)")
