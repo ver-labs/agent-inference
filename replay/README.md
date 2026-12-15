@@ -63,6 +63,14 @@ The summary shows how much of each task's previous prompt was still cached when
 its next request arrived, which is what other sessions take away. A run with
 more than one session cannot be resumed; use a new label.
 
+On a GPU machine, `run_sessions_gpu.sh` repeats this for 1, 4, 8, 16 and 32 sessions
+with the same tasks each time, and saves vLLM's `/metrics` after every run:
+
+```bash
+TASKS=4 SESSIONS="1 2" TRIALS=1 bash replay/run_sessions_gpu.sh   # smoke test
+bash replay/run_sessions_gpu.sh                                   # full sweep
+```
+
 ## On a rented GPU
 
 On a Linux machine with an NVIDIA GPU (tested on an H100 with 80 GB) and access
