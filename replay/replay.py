@@ -46,6 +46,8 @@ def parse_args():
     p.add_argument("--label", help="name of this run, e.g. cold or warm-2")
     p.add_argument("--url", default="http://127.0.0.1:8000")
     p.add_argument("--model", default=MODEL, help="model name the server serves")
+    p.add_argument("--traces", default="tasks", choices=["tasks", "tau2", "bfcl"],
+                   help="which file in data/ to replay (tasks is SWE-bench)")
     p.add_argument("--tasks", type=int, default=5, help="how many tasks to replay")
     p.add_argument("--max-context", type=int, default=32768,
                    help="skip tasks whose largest prompt plus reply exceeds this")
@@ -71,21 +73,34 @@ def parse_args():
     return args
 
 
-def pick_tasks(n, max_context, seed):
+def largest_need(tasks, traces, tokenizer):
+    """Most tokens any request of each task needs, prompt plus reply."""
+    largest = {}
+    if traces == "tasks":
+        with open(ROOT / "results" / "tokens.csv") as f:
+            for row in csv.DictReader(f):
+                task = tasks[row["task_id"]]
+                reply = task["turns"][int(row["turn"]) - 1]["max_tokens"]
+                need = int(row["total"]) + reply
+                largest[row["task_id"]] = max(need, largest.get(row["task_id"], 0))
+        return largest
+    for task_id, task in tasks.items():  # prompts only grow, so the last turn is the largest
+        last = task["turns"][-1]
+        prompt = render(tokenizer, task["messages"][: last["n_messages"]])
+        largest[task_id] = len(tokenizer(prompt, add_special_tokens=False)["input_ids"]) + max(
+            t["max_tokens"] for t in task["turns"])
+    return largest
+
+
+def pick_tasks(n, max_context, seed, traces, tokenizer):
     """Choose tasks that fit the context, at most one per GitHub issue."""
     tasks = {}
-    with open(ROOT / "data" / "tasks.jsonl") as f:
+    with open(ROOT / "data" / f"{traces}.jsonl") as f:
         for line in f:
             task = json.loads(line)
             tasks[task["task_id"]] = task
 
-    largest = {}
-    with open(ROOT / "results" / "tokens.csv") as f:
-        for row in csv.DictReader(f):
-            task = tasks[row["task_id"]]
-            reply = task["turns"][int(row["turn"]) - 1]["max_tokens"]
-            need = int(row["total"]) + reply
-            largest[row["task_id"]] = max(need, largest.get(row["task_id"], 0))
+    largest = largest_need(tasks, traces, tokenizer)
 
     fitting = sorted(t for t in tasks if largest[t] <= max_context)
     random.Random(seed).shuffle(fitting)
@@ -256,7 +271,7 @@ def main():
     snapshot_download(MODEL, revision=REVISION, local_dir=TOKENIZER_DIR,
                       allow_patterns=["tokenizer*", "special_tokens_map.json"])
     tokenizer = AutoTokenizer.from_pretrained(TOKENIZER_DIR)
-    tasks, fitting = pick_tasks(args.tasks, args.max_context, args.seed)
+    tasks, fitting = pick_tasks(args.tasks, args.max_context, args.seed, args.traces, tokenizer)
     if not tasks:
         sys.exit("no task fits --max-context")
     requests = sum(len(t["turns"]) for t in tasks)

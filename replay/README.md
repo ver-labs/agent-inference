@@ -7,6 +7,29 @@ uv run replay/prepare.py       # download traces, write data/tasks.jsonl
 uv run replay/count_tokens.py  # count new and repeated tokens per turn
 ```
 
+### Other trace sets
+
+Two more sets use the same task format. Convert one, then pass `--traces` to the
+replay script (the default is the SWE-bench set above).
+
+```bash
+uv run replay/prepare_tau2.py   # tau2-bench airline and retail, GPT-4.1 agent, data/tau2.jsonl
+uv run replay/prepare_bfcl.py   # BFCL v4 multi-turn, Claude Sonnet 4.5, data/bfcl.jsonl
+uv run replay/replay.py --traces tau2 --label tau2-warm
+```
+
+| | SWE-bench | tau2-bench | BFCL multi-turn |
+| --- | --- | --- | --- |
+| What the agent does | edits code with shell tools | helps a customer, calls tools | calls functions on simulated systems |
+| Recorded pause before a request | tool time, seconds to minutes | the simulated user's reply time, about 1.7 s on average | none, always 0 |
+| Prompt size | large, grows to tens of thousands of tokens | policy plus conversation, about 3,000 tokens | short, no function docs in the log |
+
+tau2-bench has no real tool time, since its tools answer at once. The pause is the
+time the simulated user took to write back, a stand-in for a person typing. BFCL's
+log has no pauses and does not include the function documentation the model was
+given, so its prompts are shorter than in the original runs. Use these sets for
+the shape of the conversation, and the SWE-bench set for real tool time.
+
 ## Replay
 
 Start a server, then run the script. Restart the server between cold and warm.
